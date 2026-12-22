@@ -175,8 +175,13 @@ def contains_reference_ad(pdf_path):
     for index, page in enumerate(reader.pages):
         if has_reference_ad_image(page):
             return True
-        if index == 0 and page.images:
-            rendered_page = _render_page_for_image_match(page, scale=0.35)
+        if index == 0:
+            try:
+                page_imgs = page.images
+            except LimitReachedError:
+                page_imgs = []
+            if page_imgs:
+                rendered_page = _render_page_for_image_match(page, scale=0.35)
             if any(
                 _candidate_cover_matches(
                     rendered_page,
