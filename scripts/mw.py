@@ -15,6 +15,7 @@ import pypdfium2 as pdfium
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import ContentStream, RectangleObject
+from pypdf.errors import LimitReachedError
 from reportlab.pdfgen import canvas
 
 import wm
@@ -35,6 +36,17 @@ REFERENCE_SKIP_IMAGE_HASHES = tuple(_SKIP_HASH_DATA["skipImageHashes"])
 FRONT_PAGE_COVER_IMAGE_HASHES = tuple(_SKIP_HASH_DATA["coverImageHashes"])
 _COVER_TEMPLATE_DIR = _ASSETS_DIR / "mw_cover_reference_images"
 _SKIP_TEMPLATE_DIR = _ASSETS_DIR / "mw_skip_reference_images"
+
+# ------------------------------------------------------------------
+# pypdf image buffer limit — default is 75MB which is too small for
+# some newspaper pages (e.g. Daily Apptakk ~89MB). Raise it to 200MB
+# so the reference-ad check doesn't crash mid-run.
+# ------------------------------------------------------------------
+try:
+    import pypdf.generic._image_xobject as _pypdf_img_mod
+    _pypdf_img_mod._MAX_IMAGE_BUFFER_SIZE = 200_000_000  # 200 MB
+except Exception:
+    pass
 
 
 def _load_reference_template(path):
@@ -136,9 +148,16 @@ def _render_page_for_image_match(page, scale=0.35):
 
 
 def has_reference_ad_image(page):
-    page_images = page.images
+    try:
+        page_images = page.images
+    except LimitReachedError:
+        page_images = []
+
     for page_image in page_images:
-        fingerprint = image_difference_hash(page_image.image)
+        try:
+            fingerprint = image_difference_hash(page_image.image)
+        except LimitReachedError:
+            continue  # Skip oversized images — don't crash the whole PDF
         if (
             _matches_reference_hash(fingerprint, AUTO_SKIP_PAGE_HASHES)
             or _matches_reference_hash(fingerprint, REFERENCE_SKIP_IMAGE_HASHES)
