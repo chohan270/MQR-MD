@@ -698,6 +698,12 @@ async function startSession(sessionId) {
                     console.error(`Error in plugin ${malik_cmd_input}:`, err.message);
                 }
             }
+            else {
+                // Unknown command — let the user know
+                try {
+                    await malik_sock.sendMessage(malik_origin, { text: `❓ Unknown command: *.${malik_cmd_input}*\nType *.menu* to see available commands.` });
+                } catch (e) { }
+            }
         }
     }
 }
