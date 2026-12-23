@@ -92,7 +92,7 @@ EDITIONS_CACHE_HOURS = 24
 PKT = timezone(timedelta(hours=5))
 
 FULL_IMG_RE = re.compile(
-    r'(?:https?://epaper\.dailyausaf\.com/)?issues/\d{4}-\d{2}-\d{2}/\d+-full\.jpg',
+    r'(?:https?://(?:www\.)?epaper\.dailyausaf\.com/)?/?issues/\d{4}[-/]\d{4}-\d{2}-\d{2}/(?:\d+/)?\d+-full\.(?:jpe?g|png|webp)',
     re.IGNORECASE,
 )
 OG_IMAGE_RE = re.compile(
