@@ -119,7 +119,7 @@ def image_difference_hash(image):
         image = rgba.convert("RGB")
 
     grayscale = image.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
-    pixels = list(grayscale.getdata())
+    pixels = _get_pixels(grayscale)
     fingerprint = 0
     for y in range(8):
         for x in range(8):
@@ -578,6 +578,14 @@ def cover_front_page_regions(page, boxes, rendered_size):
     return len(pdf_boxes), writer_page
 
 
+def _get_pixels(grayscale):
+    """Pillow 14 mein getdata() deprecated hai, get_flattened_data() use karo.
+    Purani Pillow versions ke liye fallback."""
+    if hasattr(grayscale, 'get_flattened_data'):
+        return list(grayscale.get_flattened_data())
+    return list(grayscale.getdata())
+
+
 def is_promo_page(page):
     try:
         text = (page.extract_text() or "").lower()
@@ -593,7 +601,7 @@ def is_promo_page(page):
             return False
         image = images[0].image.convert("L")
         image.thumbnail((150, 150))
-        pixels = list(image.getdata())
+        pixels = _get_pixels(image)
         return bool(pixels) and sum(pixels) / len(pixels) < DARKNESS_THRESHOLD
     except Exception:
         return False
