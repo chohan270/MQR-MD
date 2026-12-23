@@ -355,10 +355,15 @@ def _multiply_pdf_matrices(first, second):
 
 
 def _find_embedded_cover_boxes(page):
-    image_hashes = {
-        image.name.rsplit(".", 1)[0]: image_difference_hash(image.image)
-        for image in page.images
-    }
+    image_hashes = {}
+    try:
+        for image in page.images:
+            try:
+                image_hashes[image.name.rsplit(".", 1)[0]] = image_difference_hash(image.image)
+            except LimitReachedError:
+                pass  # Skip oversized images
+    except LimitReachedError:
+        pass  # page.images itself can raise
     boxes = []
     identity = (1, 0, 0, 1, 0, 0)
 
