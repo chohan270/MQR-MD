@@ -561,6 +561,10 @@ def cover_front_page_regions(page, boxes, rendered_size):
     if page_area > 0 and (total_box_area / page_area) > 0.30:
         return 0  # Too much area — likely false positive, skip patching
 
+    # pypdf 7: merge_page() ke liye page pehle PdfWriter mein attach hona chahiye
+    writer = PdfWriter()
+    writer.add_page(page)
+    writer_page = writer.pages[0]
     patch = build_patch_overlay(
         float(media.width),
         float(media.height),
@@ -568,8 +572,10 @@ def cover_front_page_regions(page, boxes, rendered_size):
         float(media.left),
         float(media.bottom),
     )
-    page.merge_page(patch)
-    return len(pdf_boxes)
+    writer_page.merge_page(patch)
+
+    # Return modified page from writer (caller must use this instead of original)
+    return len(pdf_boxes), writer_page
 
 
 def is_promo_page(page):
@@ -682,6 +688,10 @@ def remove_bottom_watermark(pages):
         if not boxes:
             continue
         mediabox = page.mediabox
+        # pypdf 7: page must be attached to a writer before merge_page
+        writer = PdfWriter()
+        writer.add_page(page)
+        writer_page = writer.pages[0]
         patch = build_patch_overlay(
             float(mediabox.width),
             float(mediabox.height),
@@ -689,7 +699,9 @@ def remove_bottom_watermark(pages):
             float(mediabox.left),
             float(mediabox.bottom),
         )
-        page.merge_page(patch)
+        writer_page.merge_page(patch)
+        # Replace original page object with the writer's modified page
+        pages[pages.index(page)] = writer_page
         covered += 1
     return covered
 
@@ -717,10 +729,18 @@ def process_pdf(pdf_path, output_path, skip_reference_images=False):
     if not pages:
         raise ValueError("PDF has no pages")
 
-    cover_boxes, rendered_size = find_front_page_cover_boxes(pages[0])
+    # pypdf 7: merge_page() requires pages attached to a writer.
+    # Create a writer, add all pages, then work with writer.pages.
+    writer = PdfWriter()
+    for page in pages:
+        writer.add_page(page)
+
+    cover_boxes, rendered_size = find_front_page_cover_boxes(writer.pages[0])
     if cover_boxes:
-        covered = cover_front_page_regions(pages[0], cover_boxes, rendered_size)
+        covered, front_page = cover_front_page_regions(writer.pages[0], cover_boxes, rendered_size)
         print(f"  Covered {covered} matching reference-image area(s) on the front page")
+        writer.pages[0] = front_page  # replace with merged page
+        pages[0] = front_page
 
     remove_promo_pages(pages)
     remove_bottom_watermark(pages)
