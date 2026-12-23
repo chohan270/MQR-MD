@@ -513,6 +513,16 @@ async function startSession(sessionId) {
             sessionState.isConnected = true;
             sessionState.qr = null;
             console.log(`✅ ${sessionId}: Connected to WhatsApp`);
+            pdfQueue.processRecentItems(malik_sock, sessionId)
+                .then((results) => {
+                    const sent = results.filter((result) => result.status === 'sent').length;
+                    if (results.length) {
+                        console.log(`[PDF-QUEUE] startup recovery finished: ${sent}/${results.length} recent PDF(s) sent or handled`);
+                    }
+                })
+                .catch((error) => {
+                    console.error(`[PDF-QUEUE] startup recovery failed: ${error.message}`);
+                });
             try {
                 epaperEngine.init(malik_sock, sessionId);
                 epaperEngine.updateSocket(malik_sock);
@@ -533,14 +543,14 @@ async function startSession(sessionId) {
 
         for (const malik_msg of incomingMessages) {
             try {
-                await handleIncomingMessage(malik_sock, sessionId, malik_msg);
+                await handleIncomingMessage(malik_sock, sessionId, malik_msg, malik_m.type);
             } catch (error) {
                 console.error(`[MESSAGE] unhandled message error: ${error.message}`);
             }
         }
     });
 
-    async function handleIncomingMessage(malik_sock, sessionId, malik_msg) {
+    async function handleIncomingMessage(malik_sock, sessionId, malik_msg, upsertType) {
         if (!malik_msg?.message) return;
 
         const malik_origin = malik_msg.key.remoteJid;
@@ -549,15 +559,30 @@ async function startSession(sessionId) {
         const malik_text = malik_getMessageText(malik_msg.message);
 
         if (malik_unwrapMessage(malik_msg.message).reactionMessage) {
-            // Reactions are intentionally ignored. PDF processing is controlled
-            // only through the owner's private .mw batch command.
+            // Reactions are intentionally ignored; PDF processing is handled
+            // on message arrival or through the owner's private .mw commands.
             return;
         }
 
         if (!malik_msg.key.fromMe && malik_isPdfDocument(malik_msg.message)) {
-            pdfQueue.rememberAndQueue(sessionId, malik_msg).catch((error) => {
-                console.error(`[PDF-QUEUE] could not save ${malik_msg.key.id}: ${error.message}`);
-            });
+            const queuePdf = upsertType === 'notify'
+                ? pdfQueue.processIncomingPdf(malik_sock, sessionId, malik_msg)
+                : pdfQueue.rememberAndQueue(sessionId, malik_msg);
+            queuePdf
+                .then((result) => {
+                    if (result?.status === 'failed') {
+                        console.error(`[PDF-QUEUE] automatic processing failed for ${malik_msg.key.id}: ${result.error}`);
+                    } else if (result?.status === 'duplicate') {
+                        console.log(`[PDF-QUEUE] skipped 24-hour duplicate: ${result.fileName}`);
+                    } else if (result?.status === 'reference-image-skipped') {
+                        console.log(`[PDF-QUEUE] skipped reference ad image: ${result.fileName}`);
+                    } else if (result?.status === 'source-is-only-target') {
+                        console.log(`[PDF-QUEUE] skipped sending ${result.fileName} back to its source group`);
+                    }
+                })
+                .catch((error) => {
+                    console.error(`[PDF-QUEUE] could not queue/process ${malik_msg.key.id}: ${error.message}`);
+                });
         }
 
         let globalCfg = null;
@@ -673,6 +698,12 @@ async function startSession(sessionId) {
                     console.error(`Error in plugin ${malik_cmd_input}:`, err.message);
                 }
             }
+            else {
+                // Unknown command — let the user know
+                try {
+                    await malik_sock.sendMessage(malik_origin, { text: `❓ Unknown command: *.${malik_cmd_input}*\nType *.menu* to see available commands.` });
+                } catch (e) { }
+            }
         }
     }
 }
@@ -687,8 +718,11 @@ async function startSession(sessionId) {
 const MALIK_CLEANUP_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 const MALIK_TEMP_DIR = path.join(__dirname, 'temp');
 const MALIK_TEMP_FILE_MAX_AGE_MS = 10 * 60 * 1000; // 10 minutes
+let malik_cacheCleanupRunning = false;
 
-function malik_performCacheCleanup() {
+async function malik_performCacheCleanup() {
+    if (malik_cacheCleanupRunning) return;
+    malik_cacheCleanupRunning = true;
     try {
         const expiry = Date.now() - MALIK_PDF_CACHE_TTL_MS;
         for (const [key, cached] of malik_pdfCache.entries()) {
@@ -713,6 +747,16 @@ function malik_performCacheCleanup() {
             }
         }
 
+        await pdfQueue.cleanupTemporaryFiles();
+        for (const [sessionId, sessionState] of sessions) {
+            if (!sessionState.isConnected) continue;
+            try {
+                await pdfQueue.cleanupExpiredItems(sessionId);
+            } catch (error) {
+                console.error(`[PDF-QUEUE] retention cleanup failed for ${sessionId}: ${error.message}`);
+            }
+        }
+
         // 2. Nudge garbage collection if Node was started with --expose-gc
         if (typeof global.gc === 'function') {
             global.gc();
@@ -721,6 +765,8 @@ function malik_performCacheCleanup() {
         console.log(`🧹 [Cache Cleanup] Cache & garbage cleaned. Session, SourceJids & TargetJids untouched — bot stays connected and fast.`);
     } catch (e) {
         console.error('Cache Cleanup Error:', e.message);
+    } finally {
+        malik_cacheCleanupRunning = false;
     }
 }
 
@@ -745,12 +791,19 @@ async function main() {
                 if (dbResult) console.log('✅ Database connected');
             }
 
+            await pdfQueue.cleanupTemporaryFiles();
+
             // Start default session
             const sessionId = config.sessionId || 'malik_session';
+            try {
+                await pdfQueue.cleanupExpiredItems(sessionId);
+            } catch (error) {
+                console.error(`[PDF-QUEUE] startup retention cleanup failed for ${sessionId}: ${error.message}`);
+            }
             await startSession(sessionId);
 
             // 4. Start the 5-minute cache/garbage cleanup loop (session-safe, non-disruptive)
-            setInterval(malik_performCacheCleanup, MALIK_CLEANUP_INTERVAL_MS);
+            setInterval(() => { void malik_performCacheCleanup(); }, MALIK_CLEANUP_INTERVAL_MS);
         } catch (err) {
             console.error('❌ Initialization Error:', err);
         }

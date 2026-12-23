@@ -3,7 +3,7 @@
  * Auto-Forward Command with Global Support
  * MQR MD WhatsApp automation
  */
-const { malik_updateGroupSettings, malik_getGroupSettings, malik_getGlobalAutoForward, malik_updateGlobalAutoForward, malik_getEpaperConfig, malik_updateEpaperConfig, malik_clearEpaperSentToday } = require('../maliklib/database');
+const { malik_updateGroupSettings, malik_getGroupSettings, malik_getGlobalAutoForward, malik_updateGlobalAutoForward, malik_getEpaperConfig, malik_updateEpaperConfig, malik_clearEpaperSentToday, malik_countSharedPdfRecords } = require('../maliklib/database');
 const epaperEngine = require('../maliklib/epaperEngine');
 const pdfQueue = require('../maliklib/pdfQueue');
 
@@ -51,6 +51,160 @@ module.exports = {
             const mwArgs = malik_command === 'mw' ? malik_args : malik_args.slice(1);
             const mwAction = mwArgs[0]?.toLowerCase();
             const items = await pdfQueue.listItems(sessionId);
+            if (mwAction === 'menu') {
+                const config = await malik_getEpaperConfig(sessionId);
+                const enabled = config?.mwAutoEnabled !== false;
+                return await sock.sendMessage(from, {
+                    text: commandPanel('AUTOMATIC MW PDF', [
+                        `Auto processing: ${enabled ? 'ON' : 'OFF'}`,
+                        '',
+                        '.mw auto status — current status',
+                        '.mw auto on — process new group PDFs automatically',
+                        '.mw auto off — keep incoming PDFs in the manual queue',
+                        '.mw list — view recent pending PDFs',
+                        '.mw process all — manually process pending PDFs',
+                        '.mw exclude list — view excluded group/sender pairs',
+                        '.mw exclude add <group@g.us> <senderJid[,senderJid]> — add exclusions',
+                        '.mw exclude remove <group@g.us> <senderJid[,senderJid]> — remove exclusions',
+                        '',
+                        'Social Media/phone watermark cleanup runs before delivery for automatic and manual PDFs.',
+                        'If cleanup cannot verify removal, the PDF is not sent and an alert is sent to this personal chat.',
+                        'Same normalized filename is shared with .af epaper for 24-hour duplicate protection.',
+                        'PDF exclusions apply to the listed sender JIDs only within each listed group.'
+                    ])
+                }, { quoted: malik_msg });
+            }
+            if (mwAction === 'exclude') {
+                const operation = mwArgs[1]?.toLowerCase() || 'list';
+                const config = await malik_getEpaperConfig(sessionId);
+                const exclusions = (config?.excludedPdfSources || pdfQueue.DEFAULT_EXCLUDED_PDF_SOURCES)
+                    .map((entry) => ({
+                        groupJid: String(entry.groupJid || '').toLowerCase(),
+                        senderJids: [...(entry.senderJids || [])].map((jid) => String(jid).toLowerCase())
+                    }));
+
+                if (operation === 'list') {
+                    const lines = exclusions.length
+                        ? exclusions.flatMap((entry) => [
+                            `Group: ${entry.groupJid}`,
+                            ...entry.senderJids.map((jid) => `  • ${jid}`)
+                        ])
+                        : ['No excluded group/sender pairs configured.'];
+                    return await sock.sendMessage(from, {
+                        text: commandPanel('MW PDF EXCLUSIONS', [
+                            ...lines,
+                            '',
+                            'Add: .mw exclude add <group@g.us> <senderJid[,senderJid]>',
+                            'Remove: .mw exclude remove <group@g.us> <senderJid[,senderJid]>'
+                        ])
+                    }, { quoted: malik_msg });
+                }
+
+                if (!['add', 'remove'].includes(operation)) {
+                    return await sock.sendMessage(from, {
+                        text: commandPanel('MW PDF EXCLUSIONS', [
+                            '❌ Usage: .mw exclude list',
+                            '.mw exclude add <group@g.us> <senderJid[,senderJid]>',
+                            '.mw exclude remove <group@g.us> <senderJid[,senderJid]>'
+                        ])
+                    }, { quoted: malik_msg });
+                }
+
+                const groupJid = (mwArgs[2] || '').toLowerCase().replace(/:\d+(?=@)/, '');
+                const senderJids = [...new Set(
+                    mwArgs.slice(3).join(' ').split(/[,\s]+/)
+                        .map((jid) => jid.toLowerCase().replace(/:\d+(?=@)/, ''))
+                        .filter(Boolean)
+                )];
+                const validGroup = /^\d{5,}(?:-\d+)?@g\.us$/.test(groupJid);
+                const invalidSenders = senderJids.filter(
+                    (jid) => !/^\d{5,}@(s\.whatsapp\.net|lid|c\.us)$/.test(jid)
+                );
+                if (!validGroup || !senderJids.length || invalidSenders.length) {
+                    return await sock.sendMessage(from, {
+                        text: commandPanel('MW PDF EXCLUSIONS', [
+                            '❌ Provide one valid group JID and one or more sender JIDs.',
+                            'Sender JIDs may be comma-separated (including @lid).',
+                            'Example: .mw exclude add 120363000000000000@g.us 123456789012@s.whatsapp.net,987654321098@lid'
+                        ])
+                    }, { quoted: malik_msg });
+                }
+
+                let changed = [];
+                if (operation === 'add') {
+                    let entry = exclusions.find((item) => item.groupJid === groupJid);
+                    if (!entry) {
+                        entry = { groupJid, senderJids: [] };
+                        exclusions.push(entry);
+                    }
+                    changed = senderJids.filter((jid) => !entry.senderJids.includes(jid));
+                    entry.senderJids = [...new Set([...entry.senderJids, ...senderJids])];
+                } else {
+                    const entry = exclusions.find((item) => item.groupJid === groupJid);
+                    changed = senderJids.filter((jid) => entry?.senderJids.includes(jid));
+                    if (entry) {
+                        entry.senderJids = entry.senderJids.filter((jid) => !senderJids.includes(jid));
+                        if (!entry.senderJids.length) {
+                            exclusions.splice(exclusions.indexOf(entry), 1);
+                        }
+                    }
+                }
+
+                if (!changed.length) {
+                    return await sock.sendMessage(from, {
+                        text: commandPanel('MW PDF EXCLUSIONS', [
+                            operation === 'add' ? 'ℹ️ All provided pairs are already excluded.' : 'ℹ️ No matching exclusion pairs were found.'
+                        ])
+                    }, { quoted: malik_msg });
+                }
+
+                const updated = await malik_updateEpaperConfig(sessionId, { excludedPdfSources: exclusions });
+                if (!updated) {
+                    return await sock.sendMessage(from, {
+                        text: commandPanel('MW PDF EXCLUSIONS', ['❌ Could not save exclusions. Check the MongoDB connection.'])
+                    }, { quoted: malik_msg });
+                }
+                return await sock.sendMessage(from, {
+                    text: commandPanel('MW PDF EXCLUSIONS', [
+                        `✅ ${operation === 'add' ? 'Added' : 'Removed'} ${changed.length} sender exclusion(s) for ${groupJid}.`,
+                        ...changed.map((jid) => `• ${jid}`)
+                    ])
+                }, { quoted: malik_msg });
+            }
+            if (mwAction === 'auto') {
+                const setting = mwArgs[1]?.toLowerCase() || 'status';
+                if (!['on', 'off', 'status'].includes(setting)) {
+                    return await sock.sendMessage(from, {
+                        text: commandPanel('AUTOMATIC MW PDF', ['❌ Usage: .mw auto on, .mw auto off, or .mw auto status'])
+                    }, { quoted: malik_msg });
+                }
+                if (setting !== 'status') {
+                    const updated = await malik_updateEpaperConfig(sessionId, { mwAutoEnabled: setting === 'on' });
+                    if (!updated) {
+                        return await sock.sendMessage(from, {
+                            text: commandPanel('AUTOMATIC MW PDF', ['❌ Could not save the setting. Check the MongoDB connection.'])
+                        }, { quoted: malik_msg });
+                    }
+                }
+                const config = await malik_getEpaperConfig(sessionId);
+                const enabled = config?.mwAutoEnabled !== false;
+                let activeRecords;
+                try {
+                    activeRecords = await malik_countSharedPdfRecords(sessionId);
+                } catch (error) {
+                    return await sock.sendMessage(from, {
+                        text: commandPanel('AUTOMATIC MW PDF', [`❌ Could not read shared duplicate records: ${error.message}`])
+                    }, { quoted: malik_msg });
+                }
+                return await sock.sendMessage(from, {
+                    text: commandPanel('AUTOMATIC MW PDF', [
+                        `Auto processing: ${enabled ? 'ON' : 'OFF'}`,
+                        `Shared duplicate records active: ${activeRecords}`,
+                        `Target groups: ${config?.targetJids?.length || 0}`,
+                        'Duplicate window: 24 hours'
+                    ])
+                }, { quoted: malik_msg });
+            }
             if (!mwAction || mwAction === 'list') {
                 if (!items.length) return await sock.sendMessage(from, { text: '📥 Last 6 hours mein koi pending PDF nahi hai.' }, { quoted: malik_msg });
                 const lines = items.map((item, index) => {
@@ -71,6 +225,16 @@ module.exports = {
                     const sent = results.filter((result) => result.status === 'sent').length;
                     const failed = results.filter((result) => result.status === 'failed');
                     let report = `✅ Complete\n📤 Sent: ${sent}`;
+                    const duplicates = results.filter((result) => result.status === 'duplicate').length;
+                    if (duplicates) report += `\n⏭️ Duplicate PDFs skipped: ${duplicates}`;
+                    const referenceSkips = results.filter((result) => result.status === 'reference-image-skipped').length;
+                    if (referenceSkips) report += `\n⏭️ Reference-image PDFs skipped automatically: ${referenceSkips}`;
+                    const sourceSkips = results.filter((result) => result.status === 'source-is-only-target').length;
+                    if (sourceSkips) report += `\n⏭️ Source group was the only target: ${sourceSkips}`;
+                    const partial = results.filter((result) => result.status === 'sent' && result.deliveryErrors?.length);
+                    if (partial.length) {
+                        report += `\n⚠️ Partial delivery:\n${partial.map((result) => `${result.fileName}: ${result.deliveryErrors.join('; ')}`).join('\n')}`;
+                    }
                     if (failed.length) report += `\n❌ Failed: ${failed.map((result) => `${result.fileName}: ${result.error}`).join('\n')}`;
                     await sock.sendMessage(from, { text: report }).catch(() => {});
                 }).catch(async (error) => {
@@ -79,7 +243,7 @@ module.exports = {
                 return;
             }
 
-            return await sock.sendMessage(from, { text: '❓ Use `.mw list`, `.mw process 1,2` or `.mw process all`.' }, { quoted: malik_msg });
+            return await sock.sendMessage(from, { text: '❓ Use `.mw menu`, `.mw auto on/off/status`, `.mw list`, or `.mw process all`.' }, { quoted: malik_msg });
         }
 
         // ─────────────────────────────────────────────────────────────────────
@@ -129,9 +293,45 @@ module.exports = {
                 if (!jids.length) {
                     return await sock.sendMessage(from, { text: commandPanel('EPAPER CONTROL', ['❌ No valid JIDs found.']) }, { quoted: malik_msg });
                 }
-                await malik_updateEpaperConfig(sessionId, { targetJids: jids });
+                const config = await malik_getEpaperConfig(sessionId);
+                const clearPrimary = config?.primaryJid && !jids.includes(config.primaryJid);
+                await malik_updateEpaperConfig(sessionId, {
+                    targetJids: jids,
+                    ...(clearPrimary ? { primaryJid: '' } : {})
+                });
                 return await sock.sendMessage(from, {
-                    text: commandPanel('EPAPER CONTROL', [`✅ Target groups updated (${jids.length})`, ...jids.map((j, i) => `${i + 1}. ${j}`)])
+                    text: commandPanel('EPAPER CONTROL', [
+                        `✅ Target groups updated (${jids.length})`,
+                        ...jids.map((j, i) => `${i + 1}. ${j}`),
+                        ...(clearPrimary ? ['Primary cleared because it is not in the new target list.'] : [])
+                    ])
+                }, { quoted: malik_msg });
+            }
+
+            if (sub === 'primary') {
+                const raw = malik_args.slice(2).join(' ').trim();
+                if (raw.toLowerCase() === 'off' || raw.toLowerCase() === 'clear') {
+                    await malik_updateEpaperConfig(sessionId, { primaryJid: '' });
+                    return await sock.sendMessage(from, {
+                        text: commandPanel('EPAPER CONTROL', ['✅ Primary group cleared.'])
+                    }, { quoted: malik_msg });
+                }
+
+                const jids = parseJids(raw);
+                if (jids.length !== 1) {
+                    return await sock.sendMessage(from, {
+                        text: commandPanel('EPAPER CONTROL', ['❌ Provide one target JID, or use `primary off`.', 'Example: .af epaper primary 12345@g.us'])
+                    }, { quoted: malik_msg });
+                }
+                const config = await malik_getEpaperConfig(sessionId);
+                if (!config?.targetJids?.includes(jids[0])) {
+                    return await sock.sendMessage(from, {
+                        text: commandPanel('EPAPER CONTROL', ['❌ Primary must already be in the e-paper target list.'])
+                    }, { quoted: malik_msg });
+                }
+                await malik_updateEpaperConfig(sessionId, { primaryJid: jids[0] });
+                return await sock.sendMessage(from, {
+                    text: commandPanel('EPAPER CONTROL', [`✅ Primary group set: ${jids[0]}`, 'PDF will upload here first, then forward to the other targets.'])
                 }, { quoted: malik_msg });
             }
 

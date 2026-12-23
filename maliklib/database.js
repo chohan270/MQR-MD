@@ -1,4 +1,7 @@
 const mongoose = require('mongoose');
+const { randomUUID } = require('crypto');
+const { Readable } = require('stream');
+const { DEFAULT_EXCLUDED_PDF_SOURCES } = require('./pdfExclusions');
 
 
 
@@ -122,7 +125,19 @@ const malik_globalAutoForwardSchema = new mongoose.Schema({
 // ---------------------------------------------------------------------------
 const malik_epaperConfigSchema = new mongoose.Schema({
     enabled: { type: Boolean, default: false },
+    mwAutoEnabled: { type: Boolean, default: true },
     targetJids: { type: [String], default: [] },
+    excludedPdfSources: {
+        type: [{
+            groupJid: { type: String, required: true },
+            senderJids: { type: [String], default: [] }
+        }],
+        default: () => DEFAULT_EXCLUDED_PDF_SOURCES.map((entry) => ({
+            groupJid: entry.groupJid,
+            senderJids: [...entry.senderJids]
+        }))
+    },
+    primaryJid: { type: String, default: '' },
     lastRun: { type: Date, default: null },
     lastRunSummary: { type: String, default: '' },
     // { batch: 'express'|'baqi', key: 'jang', date: 'YYYY-MM-DD', attempts: 1 }
@@ -152,6 +167,7 @@ const malik_epaperSentFileSchema = new mongoose.Schema({
     sentAt: { type: Date, default: Date.now }
 });
 malik_epaperSentFileSchema.index({ date: 1, fileName: 1 }, { unique: true });
+malik_epaperSentFileSchema.index({ sentAt: 1 }, { expireAfterSeconds: 24 * 60 * 60 });
 
 const malik_pdfQueueSchema = new mongoose.Schema({
     messageKey: { type: String, required: true, unique: true },
@@ -164,10 +180,26 @@ const malik_pdfQueueSchema = new mongoose.Schema({
     status: { type: String, enum: ['pending', 'processing', 'sent', 'failed'], default: 'pending' },
     processingAt: { type: Date, default: null },
     error: { type: String, default: '' },
+    mediaFileId: { type: String, default: '' },
     processedAt: { type: Date, default: null }
 });
+const malik_sharedPdfSchema = new mongoose.Schema({
+    normalizedName: { type: String, required: true, unique: true },
+    fileName: { type: String, required: true },
+    source: { type: String, required: true },
+    paperKey: { type: String, default: '' },
+    claimId: { type: String, required: true },
+    status: { type: String, enum: ['processing', 'sent'], required: true },
+    claimedAt: { type: Date, required: true },
+    sentAt: { type: Date, default: null },
+    expiresAt: { type: Date, required: true }
+});
+malik_sharedPdfSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 let isConnected = false;
 const pdfQueueIndexMigrations = new Map();
+const sharedPdfIndexMigrations = new Map();
+const epaperSentFileIndexMigrations = new Map();
+const pdfQueueMediaWriteTails = new Map();
 
 // ---------------------------------------------------------------------------
 // DYNAMIC MODEL HELPER
@@ -197,8 +229,136 @@ function getModel(sessionId, type) {
         case 'EpaperConfig': return mongoose.model(modelName, malik_epaperConfigSchema, collectionName);
         case 'EpaperSentFile': return mongoose.model(modelName, malik_epaperSentFileSchema, collectionName);
         case 'PdfQueue': return mongoose.model(modelName, malik_pdfQueueSchema, collectionName);
+        case 'SharedPdf': return mongoose.model(modelName, malik_sharedPdfSchema, collectionName);
         default: throw new Error(`Unknown model type: ${type}`);
     }
+}
+
+function normalizeSharedPdfName(fileName) {
+    const baseName = String(fileName || '')
+        .split(/[\\/]/)
+        .pop()
+        .replace(/\.pdf$/i, '')
+        .normalize('NFKC')
+        .toLowerCase()
+        .replace(/(?:^|[\s._-])m\.?w\.?(?=$|[\s._-])/gi, ' ');
+    return baseName.replace(/[^\p{L}\p{N}]+/gu, ' ').trim().replace(/\s+/g, ' ');
+}
+
+const PAPER_KEY_ALIASES = {
+    pakobserver: ['pak observer', 'pakistan observer'],
+    jangsundaymagazine: ['jang sunday magazine', 'jang'],
+    thenews: ['the news'],
+    nawaiwaqt: ['nawai waqt'],
+    dailypakistan: ['daily pakistan'],
+    dailypakistanlate: ['daily pakistan'],
+    naibaat: ['nai baat'],
+    naibaatmagazine: ['nai baat magazine'],
+    countrynews: ['country news'],
+    parliamenttimes: ['parliament times'],
+    jehanpakistan: ['jehan pakistan'],
+    islamk: ['islam karachi'],
+    mashriqakhbar: ['mashriq akhbar'],
+    pakistantoday: ['pakistan today'],
+    dailyausaf: ['daily ausaf'],
+    dailyk2: ['daily k2'],
+    thepatriot: ['the patriot', 'patriot'],
+    leadpakistan: ['lead pakistan'],
+    thenation: ['the nation']
+};
+
+function sharedPdfMatchesPaperKeyword(fileName, paperKey) {
+    const normalizedName = normalizeSharedPdfName(fileName);
+    const key = normalizeSharedPdfName(paperKey);
+    if (!normalizedName || !key) return false;
+
+    const aliases = [key, ...(PAPER_KEY_ALIASES[key.replace(/\s/g, '')] || [])];
+    return aliases.some((aliasValue) => {
+        const alias = normalizeSharedPdfName(aliasValue);
+        const aliasTokens = alias.split(' ');
+        if (aliasTokens.length > 1) {
+            return normalizedName.includes(alias);
+        }
+        return normalizedName.split(' ').includes(alias);
+    });
+}
+
+function extractPdfIssueDate(fileName) {
+    const normalizedName = normalizeSharedPdfName(fileName)
+        .replace(/(\d)([a-z])/g, '$1 $2')
+        .replace(/([a-z])(\d)/g, '$1 $2');
+    const monthNumbers = {
+        jan: 1, january: 1,
+        feb: 2, february: 2,
+        mar: 3, march: 3,
+        apr: 4, april: 4,
+        may: 5,
+        jun: 6, june: 6,
+        jul: 7, july: 7,
+        aug: 8, august: 8,
+        sep: 9, sept: 9, september: 9,
+        oct: 10, october: 10,
+        nov: 11, november: 11,
+        dec: 12, december: 12
+    };
+    const monthPattern = Object.keys(monthNumbers).join('|');
+    const dayFirst = normalizedName.match(new RegExp(`\\b(\\d{1,2})\\s+(${monthPattern})\\b`));
+    const monthFirst = normalizedName.match(new RegExp(`\\b(${monthPattern})\\s+(\\d{1,2})\\b`));
+    const match = dayFirst || monthFirst;
+    if (!match) return null;
+
+    const day = Number(dayFirst ? match[1] : match[2]);
+    const month = monthNumbers[dayFirst ? match[2] : match[1]];
+    if (day < 1 || day > 31) return null;
+    return `${month}-${day}`;
+}
+
+function sharedPdfMatchesPaperIssue(fileName, otherFileName, paperKey) {
+    if (
+        !sharedPdfMatchesPaperKeyword(fileName, paperKey)
+        || !sharedPdfMatchesPaperKeyword(otherFileName, paperKey)
+    ) return false;
+
+    const issueDate = extractPdfIssueDate(fileName);
+    return issueDate !== null && issueDate === extractPdfIssueDate(otherFileName);
+}
+
+async function ensureSharedPdfIndexes(sessionId) {
+    const key = sessionId || 'malik_session';
+    if (!sharedPdfIndexMigrations.has(key)) {
+        const Model = getModel(sessionId, 'SharedPdf');
+        const migration = Promise.all([
+            Model.collection.createIndex({ normalizedName: 1 }, { unique: true }),
+            Model.collection.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 })
+        ]).catch((error) => {
+            sharedPdfIndexMigrations.delete(key);
+            throw error;
+        });
+        sharedPdfIndexMigrations.set(key, migration);
+    }
+    await sharedPdfIndexMigrations.get(key);
+}
+
+async function ensureEpaperSentFileIndexes(sessionId) {
+    const key = sessionId || 'malik_session';
+    if (!epaperSentFileIndexMigrations.has(key)) {
+        const Model = getModel(sessionId, 'EpaperSentFile');
+        const migration = Promise.all([
+            Model.collection.createIndex(
+                { date: 1, fileName: 1 },
+                { unique: true }
+            ),
+            Model.collection.createIndex(
+                { sentAt: 1 },
+                { expireAfterSeconds: 24 * 60 * 60 }
+            )
+        ]).catch((error) => {
+            epaperSentFileIndexMigrations.delete(key);
+            throw error;
+        });
+        epaperSentFileIndexMigrations.set(key, migration);
+    }
+    await epaperSentFileIndexMigrations.get(key);
 }
 
 async function ensurePdfQueuePersistence(sessionId) {
@@ -753,6 +913,7 @@ async function malik_isEpaperFileSent(sessionId, date, fileName) {
 async function malik_claimEpaperFile(sessionId, date, fileName, key) {
     if (!isConnected) return true;
     try {
+        await ensureEpaperSentFileIndexes(sessionId);
         const Model = getModel(sessionId, 'EpaperSentFile');
         await Model.create({ date, fileName, key, sentAt: new Date() });
         return true;
@@ -796,11 +957,152 @@ async function malik_clearEpaperSentToday(sessionId, date) {
     try {
         const Model = getModel(sessionId, 'EpaperSentFile');
         const res = await Model.deleteMany({ date });
-        return res.deletedCount || 0;
+        const dayStart = new Date(`${date}T00:00:00+05:00`);
+        const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
+        const shared = await getModel(sessionId, 'SharedPdf').deleteMany({
+            sentAt: { $gte: dayStart, $lt: dayEnd }
+        });
+        return (res.deletedCount || 0) + (shared.deletedCount || 0);
     } catch (e) {
         console.error('DB Error clearEpaperSentToday:', e);
         return 0;
     }
+}
+
+async function malik_claimSharedPdf(sessionId, fileName, source, paperKey = '') {
+    if (!isConnected) throw new Error('MongoDB is not connected; shared PDF deduplication cannot be guaranteed');
+
+    const normalizedName = normalizeSharedPdfName(fileName);
+    if (!normalizedName) throw new Error('Cannot deduplicate a PDF without a valid filename');
+    await ensureSharedPdfIndexes(sessionId);
+
+    await ensureEpaperSentFileIndexes(sessionId);
+    const Model = getModel(sessionId, 'SharedPdf');
+    const now = new Date();
+    const legacyRecords = await getModel(sessionId, 'EpaperSentFile')
+        .find({ sentAt: { $gte: new Date(now.getTime() - 24 * 60 * 60 * 1000) } })
+        .select('fileName key sentAt')
+        .lean();
+    const candidateKey = paperKey || (source.startsWith('af:') ? source.slice(3) : '');
+
+    if (source === 'mw') {
+        const recentAfRecords = await Model.find({
+            status: 'sent',
+            expiresAt: { $gt: now },
+            source: /^af:/
+        }).select('fileName source paperKey').lean();
+        const matchingAf = recentAfRecords.find((record) => {
+            const recordedKey = record.paperKey || record.source.slice(3);
+            return sharedPdfMatchesPaperIssue(fileName, record.fileName, recordedKey);
+        });
+        const matchingLegacy = legacyRecords.find((record) => (
+            normalizeSharedPdfName(record.fileName) === normalizedName
+            || sharedPdfMatchesPaperIssue(fileName, record.fileName, record.key)
+        ));
+        if (matchingAf || matchingLegacy) return null;
+    } else if (source.startsWith('af:') && candidateKey) {
+        const recentMwRecords = await Model.find({
+            status: 'sent',
+            expiresAt: { $gt: now },
+            source: 'mw'
+        }).select('fileName').lean();
+        if (recentMwRecords.some((record) => (
+            sharedPdfMatchesPaperIssue(fileName, record.fileName, candidateKey)
+        ))) return null;
+    }
+
+    const claimId = randomUUID();
+    const leaseMs = 15 * 60 * 1000;
+    const claim = {
+        normalizedName,
+        fileName,
+        source,
+        paperKey: candidateKey,
+        claimId,
+        status: 'processing',
+        claimedAt: now,
+        sentAt: null,
+        expiresAt: new Date(now.getTime() + leaseMs)
+    };
+
+    try {
+        await Model.create(claim);
+    } catch (error) {
+        if (error.code !== 11000) throw error;
+        const reclaimed = await Model.findOneAndUpdate(
+            { normalizedName, expiresAt: { $lte: now } },
+            { $set: claim },
+            { returnDocument: 'after' }
+        ).lean();
+        if (!reclaimed) return null;
+    }
+
+    try {
+        const legacyMatch = legacyRecords.find(
+            (record) => normalizeSharedPdfName(record.fileName) === normalizedName
+        );
+        if (legacyMatch) {
+            const expiresAt = new Date(new Date(legacyMatch.sentAt).getTime() + 24 * 60 * 60 * 1000);
+            if (expiresAt > now) {
+                await Model.updateOne(
+                    { normalizedName, claimId },
+                    {
+                        $set: {
+                            fileName: legacyMatch.fileName,
+                            source: 'legacy-epaper',
+                            status: 'sent',
+                            sentAt: legacyMatch.sentAt,
+                            expiresAt
+                        }
+                    }
+                );
+                return null;
+            }
+        }
+    } catch (error) {
+        await Model.deleteOne({ normalizedName, claimId, status: 'processing' }).catch(() => {});
+        throw error;
+    }
+
+    return { normalizedName, claimId };
+}
+
+async function malik_markSharedPdfSent(sessionId, claim, fileName, source, paperKey = '') {
+    if (!isConnected) throw new Error('MongoDB is not connected while saving shared PDF status');
+    const now = new Date();
+    const result = await getModel(sessionId, 'SharedPdf').updateOne(
+        { normalizedName: claim.normalizedName, claimId: claim.claimId, status: 'processing' },
+        {
+            $set: {
+                fileName,
+                source,
+                paperKey,
+                status: 'sent',
+                sentAt: now,
+                expiresAt: new Date(now.getTime() + 24 * 60 * 60 * 1000)
+            }
+        }
+    );
+    return result.modifiedCount === 1;
+}
+
+async function malik_releaseSharedPdfClaim(sessionId, claim) {
+    if (!isConnected || !claim) return false;
+    const result = await getModel(sessionId, 'SharedPdf').deleteOne({
+        normalizedName: claim.normalizedName,
+        claimId: claim.claimId,
+        status: 'processing'
+    });
+    return result.deletedCount === 1;
+}
+
+async function malik_countSharedPdfRecords(sessionId) {
+    if (!isConnected) throw new Error('MongoDB is not connected');
+    await ensureSharedPdfIndexes(sessionId);
+    return getModel(sessionId, 'SharedPdf').countDocuments({
+        status: 'sent',
+        expiresAt: { $gt: new Date() }
+    });
 }
 
 async function malik_addPdfQueueItem(sessionId, item) {
@@ -817,6 +1119,88 @@ async function malik_addPdfQueueItem(sessionId, item) {
         console.error('DB Error addPdfQueueItem:', e);
         return null;
     }
+}
+
+function getPdfQueueMediaBucket(sessionId) {
+    if (!isConnected || !mongoose.connection.db) {
+        throw new Error('MongoDB is not connected; queued PDF media cannot be persisted');
+    }
+    const bucketName = `${sessionId || 'malik_session'}_pdf_queue_media`;
+    return new mongoose.mongo.GridFSBucket(mongoose.connection.db, { bucketName });
+}
+
+function malik_storePdfQueueMedia(sessionId, id, buffer) {
+    const key = sessionId || 'malik_session';
+    const previous = pdfQueueMediaWriteTails.get(key) || Promise.resolve();
+    const task = previous.then(() => storePdfQueueMedia(sessionId, id, buffer));
+    pdfQueueMediaWriteTails.set(key, task.catch(() => {}));
+    return task;
+}
+
+async function storePdfQueueMedia(sessionId, id, buffer) {
+    if (!isConnected) throw new Error('MongoDB is not connected; queued PDF media cannot be persisted');
+    if (!Buffer.isBuffer(buffer) || buffer.length === 0) throw new Error('Cannot persist an empty PDF attachment');
+
+    const Model = getModel(sessionId, 'PdfQueue');
+    const item = await Model.findById(id).select('mediaFileId fileName').lean();
+    if (!item) throw new Error('PDF queue item no longer exists');
+    if (item.mediaFileId) return item.mediaFileId;
+
+    const bucket = getPdfQueueMediaBucket(sessionId);
+    const filesCollection = mongoose.connection.db.collection(`${sessionId || 'malik_session'}_pdf_queue_media.files`);
+    const [mediaUsage] = await filesCollection.aggregate([
+        { $group: { _id: null, bytes: { $sum: '$length' } } }
+    ]).toArray();
+    const mediaLimitBytes = 64 * 1024 * 1024;
+    if ((mediaUsage?.bytes || 0) + buffer.length > mediaLimitBytes) {
+        console.warn(
+            `[PDF-QUEUE] not persisting ${item.fileName}: queued source-media limit of ${mediaLimitBytes} bytes reached`
+        );
+        return null;
+    }
+    const upload = bucket.openUploadStream(item.fileName, {
+        metadata: { queueItemId: String(id) }
+    });
+    const fileId = await new Promise((resolve, reject) => {
+        upload.once('error', reject);
+        upload.once('finish', () => resolve(upload.id.toString()));
+        Readable.from([buffer]).pipe(upload);
+    });
+
+    const result = await Model.updateOne(
+        { _id: id, $or: [{ mediaFileId: '' }, { mediaFileId: { $exists: false } }] },
+        { $set: { mediaFileId: fileId } }
+    );
+    if (result.modifiedCount === 1) return fileId;
+
+    await bucket.delete(new mongoose.Types.ObjectId(fileId));
+    const current = await Model.findById(id).select('mediaFileId').lean();
+    if (current?.mediaFileId) return current.mediaFileId;
+    throw new Error('Could not attach stored PDF media to its queue record');
+}
+
+async function malik_getPdfQueueMedia(sessionId, fileId) {
+    if (!isConnected) throw new Error('MongoDB is not connected; queued PDF media cannot be read');
+    if (!fileId) return null;
+
+    const bucket = getPdfQueueMediaBucket(sessionId);
+    const chunks = [];
+    await new Promise((resolve, reject) => {
+        const download = bucket.openDownloadStream(new mongoose.Types.ObjectId(fileId));
+        download.on('data', (chunk) => chunks.push(chunk));
+        download.once('error', reject);
+        download.once('end', resolve);
+    });
+    return Buffer.concat(chunks);
+}
+
+async function deletePdfQueueMedia(sessionId, fileId) {
+    if (!fileId || !isConnected) return;
+    const objectId = new mongoose.Types.ObjectId(fileId);
+    const bucketName = `${sessionId || 'malik_session'}_pdf_queue_media`;
+    const files = mongoose.connection.db.collection(`${bucketName}.files`);
+    if (!await files.findOne({ _id: objectId }, { projection: { _id: 1 } })) return;
+    await getPdfQueueMediaBucket(sessionId).delete(objectId);
 }
 
 async function malik_listPdfQueue(sessionId, since) {
@@ -888,12 +1272,64 @@ async function malik_deletePdfQueueItem(sessionId, id) {
     try {
         await ensurePdfQueuePersistence(sessionId);
         const Model = getModel(sessionId, 'PdfQueue');
-        await Model.deleteOne({ _id: id });
+        const item = await Model.findById(id).select('mediaFileId').lean();
+        const deleted = await Model.deleteOne({ _id: id });
+        if (deleted.deletedCount !== 1) return false;
+        if (item?.mediaFileId) {
+            await deletePdfQueueMedia(sessionId, item.mediaFileId);
+        }
         return true;
     } catch (e) {
         console.error('DB Error deletePdfQueueItem:', e);
         return false;
     }
+}
+
+async function malik_cleanupExpiredPdfQueue(sessionId, cutoff = new Date(Date.now() - 6 * 60 * 60 * 1000)) {
+    if (!isConnected) throw new Error('MongoDB is not connected');
+    await ensurePdfQueuePersistence(sessionId);
+    const Model = getModel(sessionId, 'PdfQueue');
+    const staleProcessingBefore = new Date(Date.now() - 15 * 60 * 1000);
+    const expiredItems = await Model.find({
+        receivedAt: { $lt: cutoff },
+        $or: [
+            { status: { $ne: 'processing' } },
+            { processingAt: null },
+            { processingAt: { $lte: staleProcessingBefore } }
+        ]
+    }).select('_id mediaFileId').lean();
+
+    let removedItems = 0;
+    let removedMedia = 0;
+    const bucket = getPdfQueueMediaBucket(sessionId);
+    for (const item of expiredItems) {
+        const deleted = await Model.deleteOne({ _id: item._id, receivedAt: { $lt: cutoff } });
+        if (deleted.deletedCount !== 1) continue;
+        removedItems += 1;
+        if (item.mediaFileId) {
+            await deletePdfQueueMedia(sessionId, item.mediaFileId);
+            removedMedia += 1;
+        }
+    }
+
+    const filesCollection = mongoose.connection.db.collection(
+        `${sessionId || 'malik_session'}_pdf_queue_media.files`
+    );
+    const expiredMedia = await filesCollection.find(
+        { uploadDate: { $lt: cutoff } },
+        { projection: { _id: 1, 'metadata.queueItemId': 1 } }
+    ).toArray();
+    for (const media of expiredMedia) {
+        const queueId = media.metadata?.queueItemId;
+        const queueItem = queueId && mongoose.Types.ObjectId.isValid(queueId)
+            ? await Model.findById(queueId).select('_id').lean()
+            : null;
+        if (queueItem) continue;
+        await bucket.delete(media._id);
+        removedMedia += 1;
+    }
+
+    return { removedItems, removedMedia };
 }
 
 module.exports = {
@@ -937,9 +1373,19 @@ module.exports = {
     malik_releaseEpaperFileClaim,
     malik_markEpaperFileSent,
     malik_clearEpaperSentToday,
+    malik_claimSharedPdf,
+    malik_markSharedPdfSent,
+    malik_releaseSharedPdfClaim,
+    malik_countSharedPdfRecords,
+    normalizeSharedPdfName,
+    sharedPdfMatchesPaperKeyword,
+    sharedPdfMatchesPaperIssue,
     malik_addPdfQueueItem,
+    malik_storePdfQueueMedia,
+    malik_getPdfQueueMedia,
     malik_listPdfQueue,
     malik_claimPdfQueueItem,
     malik_updatePdfQueueItem,
-    malik_deletePdfQueueItem
+    malik_deletePdfQueueItem,
+    malik_cleanupExpiredPdfQueue
 };

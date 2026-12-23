@@ -23,8 +23,8 @@ scripts/epaper_scheduler.py
     │  5. Result JSON print karta hai (EPAPER_RESULT_JSON:{...})
     ▼
 epaperEngine.js wapis control leta hai
-    │  1. WhatsApp groups ko document bhejta hai (fresh sendMessage — NO
-    │     "Forwarded" tag)
+    │  1. Primary group set ho to pehle wahan upload karta hai, phir baqi
+    │     target groups ko forward karta hai; warna har target par direct send
     │  2. MongoDB mein "sent" mark karta hai (duplicate-skip)
     │  3. /tmp se file delete karta hai (WhatsApp group se NAHI)
     │  4. Jo newspaper fail ho, use "pendingRetries" list mein daal deta hai
@@ -41,7 +41,7 @@ karta hai, jab tak maxRetries (default 4) khatam na ho.
 | 5:30 AM (Sunday only) | Express (Sunday ko baad mein) |
 | 4:30 AM (daily) | Early baqi newspapers download + watermark; late papers apne publication window tak hold |
 | 5:00 AM (daily) | Baqi 25 newspapers: jo ban chuki unko send + delete |
-| 8:00 AM ke baad | Mashriq, Pakistan Today, Islamk, Aaj, Nai Baat, Nawaiwaqt, Ausaf, The Nation, PakObserver, Jasarat, Khabrain: aaj ki copy available hone par retry/send |
+| 8:00 AM ke baad | Mashriq, Pakistan Today, Islamk, Aaj, Nai Baat, Nawaiwaqt, Ausaf, The Nation, PakObserver, Jasarat, Khabrain: aaj ki copy available hone par retry/send; Khabrain ke liye 2+ pages lazmi |
 | 8:00 AM ke baad | Lead Pakistan aur The Patriot: website par aaj ki edition milte hi retry/send |
 | 10:00 AM ke baad | Mashriq Akhbar: aaj ki copy available hone par retry/send |
 | 3:00 PM ke baad | Kawish: aaj ki copy available hone par retry/send |
@@ -67,25 +67,80 @@ kar sakta hai — ya `.env`/DB mein defined sudo).
 
 ```
 .af epaper set 12345@g.us, 67890@g.us    → target groups set karo (multiple, comma-separated)
+.af epaper primary 12345@g.us            → pehle is group mein upload, phir baqi targets ko forward
+.af epaper primary off                   → primary group clear karo
 .af epaper on                            → auto-system ON
 .af epaper off                           → auto-system OFF
 .af epaper run                           → abhi turant Express + Baqi + retries chalao (manual)
 .af epaper                               → status dekho (ON/OFF, targets, last run, pending retries)
+.mw menu                                 → automatic PDF controls dekho
+.mw auto status                          → .mw auto processing aur duplicate records ka status
+.mw auto on / .mw auto off               → new group PDFs ki automatic processing on/off
+.mw list                                 → recent manual/retry PDF queue dekho
+.mw process all                          → pending PDFs manually process karo
+.mw exclude list                         → excluded group/sender pairs dekho
+.mw exclude add <group@g.us> <senderJid[,senderJid]> → sender(s) ko us group mein exclude karo
+.mw exclude remove <group@g.us> <senderJid[,senderJid]> → exclusion pair(s) hatao
 ```
 
-### Owner-reaction PDF workflow
+MW PDF exclusions group-scoped hain: sender sirf us group se aane par exclude hota hai.
+Existing default exclusion pairs saved configuration mein load hote hain; remove karne ke baad
+woh dobara default ke taur par add nahi honge. Empty list bhi valid configuration hai.
 
-Kisi bhi group mein aane wali PDF generic auto-forward nahi hoti. Bot sirf
-configured owner ke reaction par us PDF ko process karta hai: `mw.py` promo
-pages/bottom watermark cleanup aur PDF merge karta hai, `wm.py` ke two-PNG
-front-page watermark rule ko use karta hai, phir `.af epaper set` wale target
-groups mein processed PDF bhejta hai. Reaction na ho to target groups mein file
-nahi bheji jati.
+### Automatic group PDF workflow
 
-Multiple reactions ek FIFO queue mein one-by-one process hoti hain. Har PDF ke
-upload attempt ke baad input/output files aur cached source message foran clear
-ho jate hain, taake 10-15 PDFs ek saath react karne par Heroku memory stable
-rahe.
+Automatic processing default-on hai. Nayi group PDF aate hi bot `mw.py` se usay
+process karke `.af epaper set` wale target groups mein bhejta hai. `.mw auto off`
+automatic sending rok kar nayi PDFs manual queue mein rakhta hai; `.mw auto on`
+usay dobara chalu karta hai.
+
+Initial excluded group/sender pairs `.mw exclude list` mein dikhte hain.
+`.mw exclude add` aur `.mw exclude remove` se unhein manage karein; sender sirf
+corresponding group mein post karne par exclude hota hai. Empty list se tamam
+sender exclusions disable ho jati hain.
+
+`.mw` aur `.af epaper` dono MongoDB ke shared filename record se deduplicate
+hote hain: normalized same filename successful send ke baad 24 ghante tak
+dobara process/send nahi hota. `.af epaper` ke newspaper keys bhi record hote
+hain; is liye Jang, Express, Ummat, Jinnah, Pakistan Observer aur configured
+newspapers ke matching naam wali `.mw` copy bhi tabhi skip hoti hai jab dono
+filenames mein newspaper aur issue date match karein. Is se kal ki issue ki
+`.mw` copy aaj ke `.af epaper` send ko block nahi karti. Record atomic claim
+se banta hai, taake same filename ki alag groups se aane wali copies double na
+bheji jayen. `.af epaper clearsent` current Pakistan-day ke records (shared
+records samet) clear karta hai.
+
+Successful `.mw` send ke baad queue record aur GridFS source PDF foran delete
+hote hain; duplicate-prevention metadata 24 ghante tak MongoDB mein rehta hai.
+Auto-processing mode mein incoming group PDF ko foran process kiya jata hai
+aur queue ke liye pehle se MongoDB media copy nahi banayi jati. Manual queue
+mode mein source-media ka MongoDB budget 64 MiB hai. Queue ke expired records aur
+un ki media har 5 minute mein clean hoti hai; queue retention 6 ghante hai.
+Bot reconnect hone par pichlay 6 ghanton ke pending group PDFs resume karta hai.
+Stale cleaner/processor jobs 15 minute ke baad terminate hote hain, aur Heroku
+`/tmp` mein bachi processing files bhi clean hoti hain.
+
+Har automatic aur manual `.mw` PDF par Social Media/phone watermark cleaner
+delivery se pehle chalta hai. Agar cleanup ke baad target watermark text phir
+bhi maujood ho, PDF target groups ko nahi bheji jati, queue mein failed rehti
+hai, aur bot apne connected personal chat mein us watermark type ka alert
+bhejta hai. Image-only newspaper pages normal pages hain: unhein ad ya
+watermark samajh kar drop/block nahi kiya jata. `.mw menu` mein is safety
+behavior ki details bhi di gayi hain.
+
+Automatic/manual PDF work FIFO mein one-by-one process hota hai. Agar
+automatic mode off ho ya processing/send fail ho, pending PDF `.mw list` mein
+manual retry ke liye rehti hai. `.mw process all` queue ki PDFs process karta
+hai; pehle se delivered duplicate skip hoti hai. User ke diye hue PBK/ad
+PDF (50-page ad PDF) ya do full-skip reference images (in mein PBK News logo
+bhi shamil hai) front page par milen to automatic aur manual dono `.mw` paths
+mein poori PDF skip hoti hai. ZIP ki baqi paanch reference photos agar front
+page par milen to sirf matching area white cover hota hai; PDF baqi `.mw`
+processing se guzarti aur targets par send hoti hai. Ye cover rule automatic
+aur manual dono par apply hota hai. Agar
+source group bhi `.af epaper` target list mein ho to PDF usi group mein wapas
+nahi bheji jati. Date-first filename, misal `7 Oct 92 News Lahore.pdf`, output
+se pehle `92 News Lahore 7Oct.pdf` ban jata hai.
 
 Group ka JID nikalne ke liye group mein `.af` bhej dein — ya jo bhi purana
 JID-finder command (`gjids`/`jid`) already bot mein hai, wahi use karein.

@@ -9,10 +9,8 @@ Ye tool AAP KI PEHLE SE MAUJOOD PDFs par kaam karta hai.
 
 YE 2 CHEEZEIN KARTA HAI:
 ------------------------
-1) WATERMARK: SIRF PEHLE PAGE (front page, jahan epaper ka naam likha
-   hota hai) par watermark PNG permanently "flatten" (hard-burn) kar
-   deta hai. BAAKI pages ko HAATH TAK NAHI LAGATA -- woh original PDF
-   se bilkul jaisi ki taisi (byte-for-byte) copy hoti hain.
+1) WATERMARK: SIRF PEHLE PAGE par watermark PNG ko PDF overlay ki tarah
+   lagata hai. Page ka original text, images aur layout preserve rehta hai.
 
    WATERMARK LOGIC -- SAARE epapers par same rule (Express ho ya koi
    bhi aur naam):
@@ -22,8 +20,7 @@ YE 2 CHEEZEIN KARTA HAI:
        * Agar header edge ke sath (bina white space ke) lag raha ho
          -> pbk.png laga do, TOP-RIGHT corner par (jaisa pehle tha).
 
-   Dono cases mein watermark hard-burned/flatten hoti hai (permanent,
-   PNG layer nahi -- image ke andar seedha bake ho jati hai).
+   Dono cases mein watermark PDF mein permanently merge hoti hai.
 
 2) MERGE: PDF ke bilkul AAKHIR mein EXTRA_LAST_PDF jod deta hai --
    isliye final file size sirf usi extra PDF jitni barhti hai, baaki
@@ -44,8 +41,12 @@ import io
 import os
 import time
 
+import pypdfium2 as pdfium
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
+from pypdf.generic import RectangleObject
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen import canvas
 
 # ===================== CONFIG =====================
 
@@ -80,6 +81,19 @@ WHITESPACE_MIN_PERCENT = 1.0     # white band agar page height ke itne % se zyad
 # This file is deliberately excluded from normal processing so it is not
 # treated as a newspaper input and is only used as the final branded tail.
 EXTRA_LAST_PDF = os.path.join(_ASSETS_DIR, "pbk.pdf")
+
+# ---- Required page-level ownership branding (applied to every newspaper page)
+# This is intentionally different from the old cleanup logic: it adds a visible
+# custom watermark on the page instead of trying to erase an external one.
+BRAND_WATERMARK_TEXT = os.environ.get(
+    "MW_BRAND_TEXT",
+    "Abb Takk Drama Serial Group - 0303-2487070",
+)
+BRAND_WATERMARK_OPACITY = float(os.environ.get("MW_BRAND_OPACITY", "0.15"))
+BRAND_WATERMARK_FONT_SIZE = int(os.environ.get("MW_BRAND_FONT_SIZE", "25"))
+BRAND_WATERMARK_ROTATION = int(os.environ.get("MW_BRAND_ROTATION", "45"))
+BRAND_WATERMARK_MARGIN = int(os.environ.get("MW_BRAND_MARGIN", "20"))
+BRAND_WATERMARK_SPACING = int(os.environ.get("MW_BRAND_SPACING", "130"))
 
 # ===================================================
 
@@ -167,26 +181,135 @@ def apply_watermark(img, png_path, width_percent, margin_percent, position, opac
     return canvas.convert("RGB")   # flatten -> ab permanent (hard-burned) hai
 
 
-def build_watermarked_front_page(reader):
-    """Page 1 ki embedded image nikaal kar sahi watermark laga ke,
-    usse ek naya single-page PDF object bana deta hai. Agar page 1
-    mein koi image na mile to (None, None) deta hai (front page bhi
-    as-is copy ho jayega). Watermark ke baad ki image bhi wapis karta
-    hai taake usi se WhatsApp preview thumbnail bana sakein."""
-    front_page = reader.pages[0]
-    imgs = front_page.images
-    if not imgs:
-        return None, None
+def render_page_image(page):
+    """PDF page ko sirf watermark placement detect karne ke liye render karta hai."""
+    buffer = io.BytesIO()
+    writer = PdfWriter()
+    writer.add_page(page)
+    writer.write(buffer)
 
-    img = imgs[0].image.convert("RGB")
+    document = pdfium.PdfDocument(buffer.getvalue())
+    try:
+        return document[0].render(scale=1).to_pil().convert("RGB")
+    finally:
+        document.close()
 
+
+def build_front_page_overlay(page, settings):
+    """Watermark PNG ko original page dimensions par ek transparent PDF overlay banata hai."""
+    png_path, width_percent, margin_percent, position, opacity_percent = settings
+    if not png_path or not os.path.exists(png_path):
+        return None
+
+    page_box = page.mediabox
+    left = float(page_box.left)
+    bottom = float(page_box.bottom)
+    page_width = float(page_box.width)
+    page_height = float(page_box.height)
+
+    with Image.open(png_path) as source:
+        watermark = source.convert("RGBA")
+    if opacity_percent < 100:
+        alpha = watermark.getchannel("A")
+        alpha = alpha.point(lambda value: int(value * (opacity_percent / 100)))
+        watermark.putalpha(alpha)
+
+    watermark_width = page_width * width_percent / 100
+    watermark_height = watermark.height * watermark_width / watermark.width
+    margin_x = page_width * margin_percent / 100
+    margin_y = page_height * margin_percent / 100
+    x = (page_width - watermark_width) / 2 if position == "top-center" else page_width - watermark_width - margin_x
+    y = page_height - watermark_height - margin_y
+
+    buffer = io.BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=(page_width, page_height))
+    pdf.drawImage(
+        ImageReader(watermark),
+        left + x,
+        bottom + y,
+        width=watermark_width,
+        height=watermark_height,
+        mask="auto",
+    )
+    pdf.save()
+    buffer.seek(0)
+    overlay = PdfReader(buffer).pages[0]
+    overlay.mediabox = RectangleObject(
+        [page_box.left, page_box.bottom, page_box.right, page_box.top]
+    )
+    return overlay
+
+
+def build_branding_overlay(page, text=None):
+    """Every page ko rotated left/right brand watermark se mark karta hai."""
+    text = (text or BRAND_WATERMARK_TEXT or "").strip()
+    if not text:
+        return None
+
+    page_box = page.mediabox
+    left = float(page_box.left)
+    bottom = float(page_box.bottom)
+    page_width = max(float(page_box.width), 1.0)
+    page_height = max(float(page_box.height), 1.0)
+
+    buffer = io.BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=(page_width, page_height))
+    pdf.setFillColorRGB(0.72, 0.72, 0.72)
+    pdf.setStrokeColorRGB(0.72, 0.72, 0.72)
+    pdf.setFillAlpha(BRAND_WATERMARK_OPACITY)
+    pdf.setStrokeAlpha(BRAND_WATERMARK_OPACITY)
+    pdf.setFont("Helvetica-Bold", BRAND_WATERMARK_FONT_SIZE)
+
+    for offset in range(BRAND_WATERMARK_MARGIN, int(page_height - BRAND_WATERMARK_MARGIN), BRAND_WATERMARK_SPACING):
+        for x, angle in (
+            (BRAND_WATERMARK_MARGIN, BRAND_WATERMARK_ROTATION),
+            (page_width - BRAND_WATERMARK_MARGIN, -BRAND_WATERMARK_ROTATION),
+        ):
+            pdf.saveState()
+            pdf.translate(x, offset)
+            pdf.rotate(angle)
+            pdf.drawCentredString(0, 0, text)
+            pdf.restoreState()
+
+    pdf.save()
+    buffer.seek(0)
+    overlay = PdfReader(buffer).pages[0]
+    overlay.mediabox = RectangleObject(
+        [left, bottom, left + page_width, bottom + page_height]
+    )
+    return overlay
+
+
+def apply_branding_to_page(page, text=None):
+    """Page ko ownership branding overlay ke sath return karta hai."""
+    overlay = build_branding_overlay(page, text=text)
+    if overlay is None:
+        return page
+
+    writer = PdfWriter()
+    writer.add_page(page)
+    branded_page = writer.pages[0]
+    branded_page.merge_page(overlay)
+    return branded_page
+
+
+def build_watermarked_front_page_for_page(front_page):
+    """Original first page preserve karke us par watermark overlay merge karta hai."""
+    img = render_page_image(front_page)
     png_path, width_percent, margin_percent, position, opacity_percent = pick_watermark_settings(img)
-    img = apply_watermark(img, png_path, width_percent, margin_percent, position, opacity_percent)
+    settings = (png_path, width_percent, margin_percent, position, opacity_percent)
+    overlay = build_front_page_overlay(front_page, settings)
+    if overlay is not None:
+        writer = PdfWriter()
+        writer.add_page(front_page)
+        front_page = writer.pages[0]
+        front_page.merge_page(overlay)
+        img = apply_watermark(img, *settings)
+    return front_page, img
 
-    buf = io.BytesIO()
-    img.save(buf, format="PDF")
-    buf.seek(0)
-    return PdfReader(buf).pages[0], img
+
+def build_watermarked_front_page(reader):
+    return build_watermarked_front_page_for_page(reader.pages[0])
 
 
 def make_thumbnail_jpeg(img, max_width=220):
@@ -219,14 +342,16 @@ def process_pdf(pdf_path, output_path):
     for idx, page in enumerate(reader.pages):
         if idx == 0:
             if watermarked_front is not None:
-                writer.add_page(watermarked_front)
+                page_to_write = apply_branding_to_page(watermarked_front)
+                writer.add_page(page_to_write)
                 print("  ✅ Page 1 (front page) watermark ho gaya")
             else:
-                writer.add_page(page)
+                page_to_write = apply_branding_to_page(page)
+                writer.add_page(page_to_write)
                 print("  ⚠️ Page 1 mein image nahi mili, watermark skip (as-is copy)")
                 front_img = None
             continue
-        writer.add_page(page)
+        writer.add_page(apply_branding_to_page(page))
 
     if EXTRA_LAST_PDF and os.path.exists(EXTRA_LAST_PDF):
         for p in PdfReader(EXTRA_LAST_PDF).pages:

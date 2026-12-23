@@ -23,7 +23,10 @@ const {
     malik_getEpaperConfig,
     malik_updateEpaperConfig,
     malik_claimEpaperFile,
-    malik_releaseEpaperFileClaim
+    malik_releaseEpaperFileClaim,
+    malik_claimSharedPdf,
+    malik_markSharedPdfSent,
+    malik_releaseSharedPdfClaim
 } = require('./database');
 
 const SCRIPTS_DIR = path.join(__dirname, '..', 'scripts');
@@ -207,6 +210,7 @@ async function runSequentialEditions(keys, onItem) {
 async function sendFiles(items, dateStr) {
     const cfg = await malik_getEpaperConfig(currentSessionId);
     const targets = cfg?.targetJids || [];
+    const primaryJid = targets.includes(cfg?.primaryJid) ? cfg.primaryJid : null;
     let sentCount = 0;
 
     for (const { key, path: filePath } of items) {
@@ -217,6 +221,7 @@ async function sendFiles(items, dateStr) {
             // No target groups set yet (or bot not connected) -- leave the
             // watermarked file sitting in /tmp so the next send/retry tick
             // can still deliver it instead of losing the work already done.
+            console.error(`[epaper] cannot send ${fileName}: ${!targets.length ? 'no target groups configured' : 'WhatsApp socket is not connected'}`);
             continue;
         }
 
@@ -225,7 +230,16 @@ async function sendFiles(items, dateStr) {
             continue;
         }
 
+        const sharedClaim = await malik_claimSharedPdf(currentSessionId, fileName, `af:${key}`, key);
+        if (!sharedClaim) {
+            console.log(`[epaper] skipping ${fileName}: matching PDF already sent/claimed (same issue date)`);
+            await fs.remove(filePath).catch(() => {});
+            await fs.remove(thumbPath).catch(() => {});
+            continue;
+        }
         if (!(await malik_claimEpaperFile(currentSessionId, dateStr, fileName, key))) {
+            console.log(`[epaper] skipping ${fileName}: already sent today`);
+            await malik_releaseSharedPdfClaim(currentSessionId, sharedClaim);
             await fs.remove(filePath).catch(() => {});
             await fs.remove(thumbPath).catch(() => {});
             continue;
@@ -240,23 +254,43 @@ async function sendFiles(items, dateStr) {
         }
 
         let anySuccess = false;
-        for (const jid of targets) {
+        if (primaryJid) {
             try {
-                // { url: <local path> } -> Baileys STREAMS the file straight
-                // from disk instead of loading the whole PDF into RAM. On a
-                // 512MB Heroku Basic dyno with several newspapers going out
-                // in parallel, this keeps memory usage flat instead of
-                // stacking up multiple full PDF buffers at once.
-                await currentSock.sendMessage(jid, {
+                const primaryMessage = await currentSock.sendMessage(primaryJid, {
                     document: { url: filePath },
                     mimetype: 'application/pdf',
                     fileName,
                     ...(jpegThumbnail ? { jpegThumbnail } : {})
                 });
                 anySuccess = true;
-                await new Promise((r) => setTimeout(r, 700)); // gentle pacing between groups
+                await new Promise((r) => setTimeout(r, 700));
+
+                for (const jid of targets.filter((targetJid) => targetJid !== primaryJid)) {
+                    try {
+                        await currentSock.sendMessage(jid, { forward: primaryMessage });
+                        await new Promise((r) => setTimeout(r, 700));
+                    } catch (e) {
+                        console.error(`[epaper] forward failed -> ${jid} (${fileName}):`, e.message);
+                    }
+                }
             } catch (e) {
-                console.error(`[epaper] send failed -> ${jid} (${fileName}):`, e.message);
+                console.error(`[epaper] primary send failed -> ${primaryJid} (${fileName}):`, e.message);
+            }
+        } else {
+            for (const jid of targets) {
+                try {
+                    // Stream the PDF from disk instead of loading it into RAM.
+                    await currentSock.sendMessage(jid, {
+                        document: { url: filePath },
+                        mimetype: 'application/pdf',
+                        fileName,
+                        ...(jpegThumbnail ? { jpegThumbnail } : {})
+                    });
+                    anySuccess = true;
+                    await new Promise((r) => setTimeout(r, 700));
+                } catch (e) {
+                    console.error(`[epaper] send failed -> ${jid} (${fileName}):`, e.message);
+                }
             }
         }
 
@@ -266,7 +300,18 @@ async function sendFiles(items, dateStr) {
             // send without having to re-download/re-watermark anything.
             console.error(`[epaper] all sends failed for ${fileName} — keeping file, will retry`);
             await malik_releaseEpaperFileClaim(currentSessionId, dateStr, fileName);
+            await malik_releaseSharedPdfClaim(currentSessionId, sharedClaim);
             continue;
+        }
+        const sharedRecorded = await malik_markSharedPdfSent(
+            currentSessionId,
+            sharedClaim,
+            fileName,
+            `af:${key}`,
+            key
+        );
+        if (!sharedRecorded) {
+            console.error(`[epaper] shared duplicate record could not be saved for ${fileName}`);
         }
         sentCount++;
         // Delete from Heroku /tmp ONLY (never from WhatsApp) -- frees both
@@ -538,12 +583,15 @@ async function getStatusText(sessionId) {
     let text = `╭━━━〔 🗞️ *EPAPER CONTROL* 〕━━━╮\n\n`;
     text += `*AUTO UPLOAD:* ${status}\n`;
     text += `*Target Groups:*\n${targets}\n\n`;
+    text += `*Primary Group:* ${cfg.primaryJid || 'Not set (send to each target)'}\n\n`;
     text += `*Last Run:* ${cfg.lastRun ? new Date(cfg.lastRun).toLocaleString('en-US', { timeZone: 'Asia/Karachi' }) : 'Never'}\n`;
     text += `*Last Summary:* ${cfg.lastRunSummary || '—'}\n\n`;
     text += `*Newspaper Timings (Pakistan time):*\n${EPAPER_TIMING_TEXT.map((line) => `  • ${line}`).join('\n')}\n\n`;
     text += `*Schedule:* Express 3:00 AM (Sun 5:30 AM) • Baqi 4:30/5:00 AM • failed newspapers retried every 15 min all day\n\n`;
     text += `*Commands:*\n`;
     text += `• \`.af epaper set jid1, jid2\` — set target groups\n`;
+    text += `• \`.af epaper primary jid\` — upload here first, then forward to other targets\n`;
+    text += `• \`.af epaper primary off\` — clear primary group\n`;
     text += `• \`.af epaper on/off\` — enable/disable\n`;
     text += `• \`.af epaper run\` — run everything right now\n`;
     text += `• \`.af epaper run <key>\` — test ONE newspaper (e.g. \`.af epaper run jang\`)\n`;
