@@ -464,7 +464,10 @@ def _pdf_boxes_to_render_pixels(page, boxes, rendered_size):
 
 
 def find_front_page_cover_boxes(page):
-    page_images = page.images
+    try:
+        page_images = page.images
+    except LimitReachedError:
+        page_images = []
     if not page_images:
         return [], (0, 0)
 
@@ -475,13 +478,17 @@ def find_front_page_cover_boxes(page):
 
     boxes = []
     candidate_indices = set()
-    for page_image in page.images:
-        fingerprint = image_difference_hash(page_image.image)
-        candidate_indices.update(
-            index
-            for index, reference in enumerate(FRONT_PAGE_COVER_IMAGE_HASHES)
-            if _matches_reference_hash(fingerprint, (reference,))
-        )
+    try:
+        for page_image in page.images:
+            fingerprint = image_difference_hash(page_image.image)
+            candidate_indices.update(
+                index
+                for index, reference in enumerate(FRONT_PAGE_COVER_IMAGE_HASHES)
+                if _matches_reference_hash(fingerprint, (reference,))
+            )
+    except LimitReachedError:
+        pass  # Skip oversized images — don't crash the whole PDF
+
     templates = (
         [_COVER_TEMPLATES[index] for index in sorted(candidate_indices)]
         if candidate_indices
@@ -547,9 +554,9 @@ def cover_boxes_to_pdf(page, boxes, rendered_size):
 def cover_front_page_regions(page, boxes, rendered_size):
     pdf_boxes = cover_boxes_to_pdf(page, boxes, rendered_size)
     if not pdf_boxes:
-        return 0
+        return 0, page
 
-    # Safety: agar boxes page ka 30% se zyada cover karte hain toh
+    # Safety: agar boxes page ka 15% se zyada cover karte hain toh
     # ye likely false positive hai (e.g. imported PDF jisme newspaper
     # reference images nahi hain). White patch lagana poora page blank
     # kar dega, isliye skip karo.
@@ -558,8 +565,8 @@ def cover_front_page_regions(page, boxes, rendered_size):
     total_box_area = 0.0
     for left, bottom, right, top in pdf_boxes:
         total_box_area += max(0, right - left) * max(0, top - bottom)
-    if page_area > 0 and (total_box_area / page_area) > 0.30:
-        return 0  # Too much area — likely false positive, skip patching
+    if page_area > 0 and (total_box_area / page_area) > 0.15:
+        return 0, page  # Too much area — likely false positive, skip patching
 
     # pypdf 7: merge_page() ke liye page pehle PdfWriter mein attach hona chahiye
     writer = PdfWriter()
