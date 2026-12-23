@@ -548,7 +548,19 @@ def cover_front_page_regions(page, boxes, rendered_size):
     pdf_boxes = cover_boxes_to_pdf(page, boxes, rendered_size)
     if not pdf_boxes:
         return 0
+
+    # Safety: agar boxes page ka 30% se zyada cover karte hain toh
+    # ye likely false positive hai (e.g. imported PDF jisme newspaper
+    # reference images nahi hain). White patch lagana poora page blank
+    # kar dega, isliye skip karo.
     media = page.mediabox
+    page_area = float(media.width) * float(media.height)
+    total_box_area = 0.0
+    for left, bottom, right, top in pdf_boxes:
+        total_box_area += max(0, right - left) * max(0, top - bottom)
+    if page_area > 0 and (total_box_area / page_area) > 0.30:
+        return 0  # Too much area — likely false positive, skip patching
+
     patch = build_patch_overlay(
         float(media.width),
         float(media.height),
