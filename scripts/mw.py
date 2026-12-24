@@ -74,7 +74,7 @@ _SKIP_REFERENCE_TEMPLATES = tuple(
 )
 if len(_SKIP_REFERENCE_TEMPLATES) != len(REFERENCE_SKIP_IMAGE_HASHES):
     raise RuntimeError("Full-PDF skip reference images are missing from the assets directory")
-REFERENCE_HASH_MAX_DISTANCE = 4
+REFERENCE_HASH_MAX_DISTANCE = 2
 REFERENCE_COVER_MATCH_THRESHOLD = 0.08
 REFERENCE_SKIP_MATCH_THRESHOLDS = (0.045, 0.065)
 REFERENCE_SKIP_MIN_WIDTH_FRACTIONS = (0.4, 0.0)
@@ -153,6 +153,7 @@ def has_reference_ad_image(page):
     except LimitReachedError:
         page_images = []
 
+    match_count = 0
     for page_image in page_images:
         try:
             fingerprint = image_difference_hash(page_image.image)
@@ -162,9 +163,13 @@ def has_reference_ad_image(page):
             _matches_reference_hash(fingerprint, AUTO_SKIP_PAGE_HASHES)
             or _matches_reference_hash(fingerprint, REFERENCE_SKIP_IMAGE_HASHES)
         ):
-            return True
+            match_count += 1
+            # Require at least 2 matching images to skip — prevents
+            # false positives from a single similar-looking image.
+            if match_count >= 2:
+                return True
 
-    if not page_images:
+    if not page_images and match_count == 0:
         fingerprint = image_difference_hash(_render_page_for_image_match(page))
         return _matches_reference_hash(fingerprint, AUTO_SKIP_PAGE_HASHES)
     return False
