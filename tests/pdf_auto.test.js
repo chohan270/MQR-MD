@@ -9,7 +9,6 @@ const {
 } = require('../maliklib/database');
 const {
     buildMwArgs,
-    buildSocialCleanerArgs,
     filterTargetGroups,
     isExcludedPdfSource,
     sanitizePdfFileName,
@@ -62,15 +61,8 @@ test('moves a leading day/month/year into the newspaper filename suffix', () => 
 test('enables reference-image skipping in both automatic and manual MW queue runs', () => {
     assert.deepEqual(buildMwArgs('/tmp/input.pdf', '/tmp/output.pdf').slice(-6), [
         '--input', '/tmp/input.pdf', '--output', '/tmp/output.pdf',
-        '--skip-reference-images', '--reference-images-checked'
+        '--skip-reference-images'
     ]);
-});
-
-test('runs the social watermark cleaner before MW processing and keeps reference-image skipping', () => {
-    assert.deepEqual(
-        buildSocialCleanerArgs('/tmp/input.pdf', '/tmp/cleaned.pdf').slice(-3),
-        ['/tmp/input.pdf', '/tmp/cleaned.pdf', '--skip-reference-images']
-    );
 });
 
 test('does not deliver an MW PDF back to its source group', () => {

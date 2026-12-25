@@ -210,14 +210,8 @@ function buildMwArgs(inputPath, outputPath) {
         script,
         '--input', inputPath,
         '--output', outputPath,
-        '--skip-reference-images',
-        '--reference-images-checked'
+        '--skip-reference-images'
     ];
-}
-
-function buildSocialCleanerArgs(inputPath, outputPath) {
-    const script = path.join(__dirname, '..', 'scripts', 'clean_social_media.py');
-    return [script, inputPath, outputPath, '--skip-reference-images'];
 }
 
 function runMw(inputPath, outputPath) {
@@ -239,63 +233,6 @@ function runMw(inputPath, outputPath) {
     });
 }
 
-function runSocialCleaner(inputPath, outputPath) {
-    return new Promise((resolve, reject) => {
-        const python = process.env.PYTHON_BIN || 'python3';
-        const script = path.join(__dirname, '..', 'scripts', 'clean_social_media.py');
-        const child = spawn(python, buildSocialCleanerArgs(inputPath, outputPath), {
-            cwd: path.dirname(script)
-        });
-        const timedOut = armProcessTimeout(child, `social cleaner for ${path.basename(inputPath)}`);
-        let stdout = '';
-        let stderr = '';
-        child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
-        child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
-        child.on('error', (error) => reject(makeSocialCleanerError({
-            status: 'verification-failed',
-            reason: error.message
-        })));
-        child.on('close', (code) => {
-            if (timedOut()) {
-                return reject(makeSocialCleanerError({
-                    status: 'verification-failed',
-                    reason: 'Social watermark cleaner timed out after 15 minutes'
-                }));
-            }
-            const marker = stdout.trim().split('\n').reverse()
-                .find((line) => line.startsWith('CLEAN_SOCIAL_MEDIA_RESULT:'));
-            let report;
-            if (marker) {
-                try {
-                    report = JSON.parse(marker.slice('CLEAN_SOCIAL_MEDIA_RESULT:'.length));
-                } catch (error) {
-                    report = {
-                        status: 'verification-failed',
-                        reason: `Cleaner returned invalid result JSON: ${error.message}`
-                    };
-                }
-            } else {
-                report = {
-                    status: 'verification-failed',
-                    reason: stderr.trim() || `Cleaner exited with code ${code} without a verification report`
-                };
-            }
-            if (code === 0 && report.status === 'reference-image-skipped') {
-                return resolve({ ...report, skipped: true });
-            }
-            if (code !== 0 || report.status !== 'cleaned') {
-                return reject(makeSocialCleanerError(report));
-            }
-            resolve(report);
-        });
-    });
-}
-
-function makeSocialCleanerError(report) {
-    const error = new Error(report.reason || 'Watermark cleanup could not be verified');
-    error.watermarkReport = report;
-    return error;
-}
 
 async function notifyOwnerOfWatermarkFailure(sock, fileName, report) {
     const ownerJid = String(sock.user?.id || '').replace(/:\d+(?=@)/, '');
@@ -347,7 +284,6 @@ async function processOne(sock, sessionId, item, targets, excludedSources = DEFA
     const base = `${Date.now()}-${safeName}`;
     const inputPath = path.join(workDir, `input-${base}`);
     const outputPath = path.join(workDir, `output-${base}`);
-    const cleanedPath = path.join(workDir, `cleaned-${base}`);
     const thumbPath = outputPath.replace(/\.pdf$/i, '.thumb.jpg');
     let sharedClaim = null;
     let deliveredAny = false;
@@ -378,16 +314,7 @@ async function processOne(sock, sessionId, item, targets, excludedSources = DEFA
         }
         await fs.promises.mkdir(workDir, { recursive: true });
         await fs.promises.writeFile(inputPath, buffer);
-        const cleaning = await runSocialCleaner(inputPath, cleanedPath);
-        if (cleaning.skipped) {
-            const released = await malik_releaseSharedPdfClaim(sessionId, sharedClaim);
-            if (!released) throw new Error('Could not release the duplicate claim after skipping a reference image');
-            const removed = await malik_deletePdfQueueItem(sessionId, claimed._id);
-            if (!removed) throw new Error('Could not remove the skipped reference-image PDF from the queue');
-            messageCache.delete(claimed.messageKey);
-            return { status: 'reference-image-skipped', fileName: claimed.fileName };
-        }
-        const processing = await runMw(cleanedPath, outputPath);
+        const processing = await runMw(inputPath, outputPath);
         if (processing.skipped) {
             const released = await malik_releaseSharedPdfClaim(sessionId, sharedClaim);
             if (!released) throw new Error('Could not release the duplicate claim after skipping a reference image');
@@ -438,7 +365,7 @@ async function processOne(sock, sessionId, item, targets, excludedSources = DEFA
         if (deliveredAny) messageCache.delete(item.messageKey);
         await fs.promises.rm(inputPath, { force: true }).catch(() => {});
         await fs.promises.rm(outputPath, { force: true }).catch(() => {});
-        await fs.promises.rm(cleanedPath, { force: true }).catch(() => {});
+
         await fs.promises.rm(thumbPath, { force: true }).catch(() => {});
     }
 }
@@ -562,6 +489,5 @@ module.exports = {
     filterTargetGroups,
     sanitizePdfFileName,
     buildMwArgs,
-    buildSocialCleanerArgs,
     DEFAULT_EXCLUDED_PDF_SOURCES
 };
